@@ -5,8 +5,10 @@ from __future__ import annotations
 
 import asyncio
 import json
+import os
 import socket
 import struct
+import subprocess
 import sys
 import textwrap
 import threading
@@ -19,7 +21,14 @@ import pytest
 from app.core.config import Settings
 from app.services import rcon
 from app.services.external_server_service import ExternalServerDetector
-from app.services.server_process import MinecraftServerManager, ServerState
+from app.services.server_process import (
+    _CREATE_BREAKAWAY_FROM_JOB,
+    MinecraftServerManager,
+    ServerState,
+    _create_detached_process,
+    _detached_launch_options,
+    _windows_creation_flags,
+)
 from app.services.server_properties_service import ServerPropertiesService
 from tests.test_server_settings_file import write_file
 
@@ -295,3 +304,65 @@ def test_closing_the_window_asks_the_server_to_stop_through_rcon_or_ctrl_c(fake_
         assert pressed == [4242] and server.commands == ["stop"]
     finally:
         server.close()
+
+
+# --- The server breaks away from the panel's job so a panel crash cannot kill it ------
+
+
+def test_windows_launch_breaks_away_from_the_job_but_keeps_the_hidden_console() -> None:
+    no_window = getattr(subprocess, "CREATE_NO_WINDOW", 0)
+    strong = _windows_creation_flags(breakaway=True)
+    weak = _windows_creation_flags(breakaway=False)
+    # Breakaway is what lets the server outlive an abrupt panel death; it is on by default.
+    assert strong & _CREATE_BREAKAWAY_FROM_JOB
+    assert not weak & _CREATE_BREAKAWAY_FROM_JOB
+    # DETACHED_PROCESS is never used: the graceful-stop Ctrl+C helper attaches to the console.
+    detached = getattr(subprocess, "DETACHED_PROCESS", 0x00000008)
+    assert not strong & detached
+    assert weak == no_window
+
+
+@pytest.mark.asyncio
+async def test_detached_process_retries_without_breakaway_when_the_job_forbids_it() -> None:
+    attempts: list[dict] = []
+
+    async def create(options: dict):
+        attempts.append(options)
+        if len(attempts) == 1:
+            denied = OSError("breakaway denied")
+            denied.winerror = 5  # ERROR_ACCESS_DENIED
+            raise denied
+        return "server-process"
+
+    result = await _create_detached_process(create)
+    assert result == "server-process"
+    # First attempt asks for breakaway; after the denial it retries without it.
+    assert attempts == [_detached_launch_options(breakaway=True), _detached_launch_options(breakaway=False)]
+
+
+@pytest.mark.asyncio
+async def test_detached_process_does_not_retry_on_other_launch_errors() -> None:
+    attempts: list[dict] = []
+
+    async def create(options: dict):
+        attempts.append(options)
+        missing = OSError("command not found")
+        missing.winerror = 2  # ERROR_FILE_NOT_FOUND: nothing breakaway can fix
+        raise missing
+
+    with pytest.raises(OSError):
+        await _create_detached_process(create)
+    assert len(attempts) == 1
+
+
+@pytest.mark.asyncio
+async def test_detached_process_propagates_posix_errors_without_retrying() -> None:
+    attempts: list[dict] = []
+
+    async def create(options: dict):
+        attempts.append(options)
+        raise OSError("boom")  # no winerror (POSIX): breakaway is not the cause
+
+    with pytest.raises(OSError):
+        await _create_detached_process(create)
+    assert len(attempts) == 1

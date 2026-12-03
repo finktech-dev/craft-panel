@@ -69,11 +69,57 @@ _CONSOLE_POLL_SECONDS: Final = 0.25
 _ADOPT_HISTORY_BYTES: Final = 128 * 1024
 
 
-def _detached_launch_options() -> dict[str, Any]:
-    """Java gets its own hidden console, so closing the panel's window never reaches it."""
+# CreateProcess flag, not always exposed by the stdlib ``subprocess`` module.
+_CREATE_BREAKAWAY_FROM_JOB: Final = 0x01000000
+# CreateProcess fails with this when a job forbids breaking away from it.
+_ERROR_ACCESS_DENIED: Final = 5
+
+
+def _windows_creation_flags(*, breakaway: bool) -> int:
+    """Windows flags that keep the server off the panel's console and, when allowed, out of its job."""
+    # CREATE_NO_WINDOW keeps the server's own hidden console, which the graceful-stop
+    # Ctrl+C helper still needs to attach to; it is never swapped for DETACHED_PROCESS.
+    flags = getattr(subprocess, "CREATE_NO_WINDOW", 0)
+    if breakaway:
+        flags |= _CREATE_BREAKAWAY_FROM_JOB
+    return flags
+
+
+def _detached_launch_options(*, breakaway: bool = True) -> dict[str, Any]:
+    """Launch the server so a panel that closes — or crashes — never drags it down.
+
+    On Windows CREATE_NO_WINDOW alone keeps the server off the panel's console but does
+    NOT take it out of the panel's Job Object: if the panel runs inside a job with
+    "kill on close" (common under Windows Terminal, the VS Code terminal and some Python
+    launchers), the whole job — the server included — dies the instant the panel does.
+    CREATE_BREAKAWAY_FROM_JOB is what actually lets the server outlive an abrupt panel
+    death. Some jobs forbid the breakaway; :func:`_create_detached_process` then retries
+    with ``breakaway=False``.
+    """
     if os.name == "nt":
-        return {"creationflags": subprocess.CREATE_NO_WINDOW}
+        return {"creationflags": _windows_creation_flags(breakaway=breakaway)}
     return {"start_new_session": True}
+
+
+async def _create_detached_process(
+    create: Callable[[dict[str, Any]], Coroutine[Any, Any, Any]],
+) -> Any:
+    """Create the detached server process, retrying without job breakaway if Windows denies it.
+
+    ``create`` takes the launch-options dict and returns the new process. When the panel's
+    job forbids breakaway, CreateProcess fails with ERROR_ACCESS_DENIED; the server then
+    launches as before (and, inside such a job, may still not outlive a panel crash).
+    """
+    try:
+        return await create(_detached_launch_options(breakaway=True))
+    except OSError as error:
+        if getattr(error, "winerror", None) != _ERROR_ACCESS_DENIED:
+            raise
+        logger.warning(
+            "The panel's job forbids breakaway; the server may not outlive a panel crash. "
+            "Launching without it."
+        )
+        return await create(_detached_launch_options(breakaway=False))
 
 
 def _decode_console(raw: bytes) -> str:
@@ -518,16 +564,19 @@ class MinecraftServerManager:
                 await asyncio.to_thread(self._enable_rcon)
                 console = await asyncio.to_thread(console_path.open, "wb")
                 try:
-                    # Detached from the panel: its own hidden console, output to a file. It keeps
-                    # running and never blocks if the panel freezes, closes or restarts.
-                    self._process = await asyncio.create_subprocess_exec(
-                        *self._settings.server_start_command,
-                        cwd=str(self._settings.server_directory),
-                        stdin=asyncio.subprocess.PIPE,
-                        stdout=console,
-                        stderr=asyncio.subprocess.STDOUT,
-                        env=environment,
-                        **_detached_launch_options(),
+                    # Detached from the panel: its own hidden console, output to a file, and
+                    # broken out of the panel's job. It keeps running and never blocks if the
+                    # panel freezes, closes, restarts or crashes.
+                    self._process = await _create_detached_process(
+                        lambda options: asyncio.create_subprocess_exec(
+                            *self._settings.server_start_command,
+                            cwd=str(self._settings.server_directory),
+                            stdin=asyncio.subprocess.PIPE,
+                            stdout=console,
+                            stderr=asyncio.subprocess.STDOUT,
+                            env=environment,
+                            **options,
+                        )
                     )
                 finally:
                     console.close()
